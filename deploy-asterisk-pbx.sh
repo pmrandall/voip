@@ -1,31 +1,38 @@
 #!/bin/bash
 # =============================================================================
-# Asterisk PBX Deployment Script - Pentest Vishing Setup
-# Target: Debian 12 / Ubuntu 24.04 on AWS EC2 (t3.small recommended)
+# Asterisk PBX Deployment Script - Caller ID Spoofing Rig
+# Target: Debian 12 on AWS EC2 (t3.small, 20GB gp3)
+# Trunk: Skyetel (IP auth, CID passthrough)
 # =============================================================================
-# 
+#
 # PRE-REQS:
-#   1. EC2 instance with Debian 12 or Ubuntu 24.04
-#   2. Elastic IP attached
-#   3. Security Group:
-#        - TCP 22 (SSH) - your IP only
-#        - UDP 5060 (SIP) - trunk provider IP(s) + your IP
-#        - UDP 10000-20000 (RTP) - trunk provider IP(s) + your IP
-#        - TCP 5061 (SIP TLS, optional) - trunk provider IP(s)
+#   1. EC2 instance with Debian 12
+#   2. Security Group:
+#        - TCP 22       (SSH)         - admin IPs only
+#        - UDP 5060     (SIP)         - operator IPs + Skyetel IPs
+#        - UDP 10000-20000 (RTP)      - operator IPs + Skyetel IPs
+#   3. Skyetel account with:
+#        - Funded balance
+#        - One US DID purchased
+#        - SIP credentials created (phone number routing)
+#        - EC2 public IP added to IP group
 #   4. Run as root or with sudo
 #
 # USAGE:
 #   chmod +x deploy-asterisk-pbx.sh
 #   sudo ./deploy-asterisk-pbx.sh
 #
-# After running, configure your SIP trunk creds in:
-#   /etc/asterisk/pjsip.conf
-#   /etc/asterisk/extensions.conf
+# AFTER RUNNING:
+#   1. Edit /etc/asterisk/pjsip.conf:
+#      - Fill in Skyetel SIP credentials (username + password)
+#      - Set operator passwords (replace all placeholders)
+#      - Set your Skyetel DID as the default callerid on each operator
+#   2. sudo asterisk -rvvv → pjsip reload
+#   3. Register softphones and test
 # =============================================================================
 
 set -euo pipefail
 
-# --- Color output ---
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -35,17 +42,15 @@ log()  { echo -e "${GREEN}[+]${NC} $1"; }
 warn() { echo -e "${YELLOW}[!]${NC} $1"; }
 err()  { echo -e "${RED}[✗]${NC} $1"; exit 1; }
 
-# --- Sanity checks ---
 [[ $EUID -ne 0 ]] && err "Run as root (sudo ./deploy-asterisk-pbx.sh)"
 
-# --- Detect public IP (EC2 metadata) ---
-log "Detecting EC2 public IP..."
+# --- Detect EC2 IPs ---
+log "Detecting EC2 IPs..."
 PUBLIC_IP=$(curl -sf --connect-timeout 5 http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || echo "")
 PRIVATE_IP=$(hostname -I | awk '{print $1}')
 
 if [[ -z "$PUBLIC_IP" ]]; then
     warn "Could not detect public IP from EC2 metadata."
-    warn "If you're behind a NAT, set PUBLIC_IP manually in pjsip.conf later."
     PUBLIC_IP="REPLACE_WITH_YOUR_PUBLIC_IP"
 fi
 
@@ -85,9 +90,8 @@ yes | contrib/scripts/install_prereq install > /dev/null 2>&1 || true
 log "Configuring Asterisk build..."
 ./configure --with-pjproject-bundled --with-jansson-bundled > /dev/null 2>&1
 
-log "Selecting Asterisk modules (this takes a minute)..."
+log "Selecting Asterisk modules..."
 make menuselect.makeopts
-# Enable opus codec, recording, and sounds
 menuselect/menuselect \
     --enable codec_opus \
     --enable CORE-SOUNDS-EN-WAV \
@@ -111,9 +115,11 @@ log "Creating asterisk system user..."
 useradd -r -d /var/lib/asterisk -s /bin/false asterisk 2>/dev/null || true
 chown -R asterisk:asterisk /var/lib/asterisk /var/log/asterisk /var/spool/asterisk /var/run/asterisk /etc/asterisk
 
-# --- PJSIP Configuration ---
+# =============================================================================
+# PJSIP Configuration
+# =============================================================================
 log "Writing PJSIP configuration..."
-cat > /etc/asterisk/pjsip.conf << 'PJSIP_EOF'
+cat > /etc/asterisk/pjsip.conf << PJSIP_EOF
 ; =============================================================================
 ; PJSIP Configuration - Pentest Vishing PBX
 ; =============================================================================
@@ -123,58 +129,48 @@ cat > /etc/asterisk/pjsip.conf << 'PJSIP_EOF'
 type=transport
 protocol=udp
 bind=0.0.0.0:5060
-; NAT: Set these to your EC2 IPs
-external_media_address=EXTERNAL_IP_PLACEHOLDER
-external_signaling_address=EXTERNAL_IP_PLACEHOLDER
-local_net=PRIVATE_IP_PLACEHOLDER/32
+; NAT: EC2 public/private IPs
+external_media_address=${PUBLIC_IP}
+external_signaling_address=${PUBLIC_IP}
+local_net=${PRIVATE_IP}/32
 local_net=10.0.0.0/8
 local_net=172.16.0.0/12
 local_net=192.168.0.0/16
 
 ; =============================================================================
-; SIP TRUNK - Update with your provider's details
+; SKYETEL TRUNK
 ; =============================================================================
-; Example below is for VoIP.ms - adjust for your provider
-;
-; [voipms]
-; type=registration
-; transport=transport-udp
-; outbound_auth=voipms-auth
-; server_uri=sip:YOUR_SERVER.voip.ms
-; client_uri=sip:YOUR_ACCOUNT@YOUR_SERVER.voip.ms
-; retry_interval=60
-;
-; [voipms-auth]
-; type=auth
-; auth_type=userpass
-; username=YOUR_ACCOUNT
-; password=YOUR_PASSWORD
-;
-; [voipms-endpoint]
-; type=endpoint
-; transport=transport-udp
-; context=from-trunk
-; disallow=all
-; allow=ulaw
-; allow=alaw
-; outbound_auth=voipms-auth
-; aors=voipms-aor
-; from_user=YOUR_ACCOUNT
-; send_pai=yes
-; send_rpid=yes
-; trust_id_outbound=yes
-;
-; [voipms-aor]
-; type=aor
-; contact=sip:YOUR_SERVER.voip.ms
-;
-; [voipms-identify]
-; type=identify
-; endpoint=voipms-endpoint
-; match=YOUR_SERVER.voip.ms
+
+[skyetel-auth]
+type=auth
+auth_type=userpass
+username=SKYETEL_USERNAME_HERE
+password=SKYETEL_PASSWORD_HERE
+
+[skyetel-endpoint]
+type=endpoint
+transport=transport-udp
+context=from-trunk
+disallow=all
+allow=ulaw
+allow=alaw
+outbound_auth=skyetel-auth
+aors=skyetel-aor
+send_pai=yes
+send_rpid=yes
+trust_id_outbound=yes
+
+[skyetel-aor]
+type=aor
+contact=sip:term.skyetel.com
+
+[skyetel-identify]
+type=identify
+endpoint=skyetel-endpoint
+match=term.skyetel.com
 
 ; =============================================================================
-; SOFTPHONE EXTENSIONS - Register your Zoiper/MicroSIP here
+; SOFTPHONE EXTENSIONS - Register your MicroSIP/Zoiper here
 ; =============================================================================
 
 [operator1]
@@ -186,16 +182,16 @@ allow=ulaw
 allow=alaw
 allow=opus
 auth=operator1-auth
-aors=operator1-aor
-callerid="Operator 1" <5551234567>
+aors=operator1
+callerid=YOUR_SKYETEL_DID
 
 [operator1-auth]
 type=auth
 auth_type=userpass
 username=operator1
-password=CHANGE_ME_STRONG_PASSWORD_1
+password=CHANGE_ME_OPERATOR1_PASSWORD
 
-[operator1-aor]
+[operator1]
 type=aor
 max_contacts=3
 remove_existing=yes
@@ -209,28 +205,71 @@ allow=ulaw
 allow=alaw
 allow=opus
 auth=operator2-auth
-aors=operator2-aor
-callerid="Operator 2" <5551234567>
+aors=operator2
+callerid=YOUR_SKYETEL_DID
 
 [operator2-auth]
 type=auth
 auth_type=userpass
 username=operator2
-password=CHANGE_ME_STRONG_PASSWORD_2
+password=CHANGE_ME_OPERATOR2_PASSWORD
 
-[operator2-aor]
+[operator2]
 type=aor
 max_contacts=3
 remove_existing=yes
 
+[operator3]
+type=endpoint
+transport=transport-udp
+context=vishing-outbound
+disallow=all
+allow=ulaw
+allow=alaw
+allow=opus
+auth=operator3-auth
+aors=operator3
+callerid=YOUR_SKYETEL_DID
+
+[operator3-auth]
+type=auth
+auth_type=userpass
+username=operator3
+password=CHANGE_ME_OPERATOR3_PASSWORD
+
+[operator3]
+type=aor
+max_contacts=3
+remove_existing=yes
+
+[operator4]
+type=endpoint
+transport=transport-udp
+context=vishing-outbound
+disallow=all
+allow=ulaw
+allow=alaw
+allow=opus
+auth=operator4-auth
+aors=operator4
+callerid=YOUR_SKYETEL_DID
+
+[operator4-auth]
+type=auth
+auth_type=userpass
+username=operator4
+password=CHANGE_ME_OPERATOR4_PASSWORD
+
+[operator4]
+type=aor
+max_contacts=3
+remove_existing=yes
 PJSIP_EOF
 
-# Replace IP placeholders
-sed -i "s/EXTERNAL_IP_PLACEHOLDER/${PUBLIC_IP}/g" /etc/asterisk/pjsip.conf
-sed -i "s/PRIVATE_IP_PLACEHOLDER/${PRIVATE_IP}/g" /etc/asterisk/pjsip.conf
-
-# --- Dialplan ---
-log "Writing dialplan (extensions.conf)..."
+# =============================================================================
+# Dialplan
+# =============================================================================
+log "Writing dialplan..."
 cat > /etc/asterisk/extensions.conf << 'DIALPLAN_EOF'
 ; =============================================================================
 ; Dialplan - Pentest Vishing PBX
@@ -245,66 +284,36 @@ writeprotect=no
 ; =============================================================================
 [vishing-outbound]
 
-; --- Standard outbound: Dials with the caller ID set on the endpoint ---
-; Dial 1 + 10-digit number
-exten => _1NXXNXXXXXX,1,NoOp(Outbound call to ${EXTEN})
+; --- Standard outbound: 10-digit US dialing ---
+exten => _NXXNXXXXXX,1,NoOp(Outbound call to ${EXTEN})
+ same => n,ExecIf($["${CALLERID(num)}" = ""]?Set(CALLERID(num)=YOUR_SKYETEL_DID))
  same => n,Set(CDR(userfield)=vishing-engagement)
  same => n,MixMonitor(${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${CALLERID(num)}-to-${EXTEN}.wav)
- same => n,Dial(PJSIP/${EXTEN}@voipms-endpoint,60,b(set-cid^s^1))
+ same => n,Dial(PJSIP/${EXTEN}@skyetel-endpoint,60)
  same => n,Hangup()
 
-; 10-digit dialing (auto-prepend 1)
-exten => _NXXNXXXXXX,1,Goto(vishing-outbound,1${EXTEN},1)
+; --- Short codes (echo test 4443 etc) ---
+exten => _XXXX,1,Dial(PJSIP/${EXTEN}@skyetel-endpoint,60)
 
 ; =============================================================================
-; SPOOF CONTEXT - Dial *SPOOFNUM*DESTNUM to set arbitrary caller ID
-; =============================================================================
-; Example: *2125551234*8005551234 spoofs 212-555-1234 calling 800-555-1234
-;
-[vishing-outbound]
-exten => _*NXXNXXXXXX*NXXNXXXXXX,1,NoOp(Spoofed call)
- same => n,Set(SPOOF_CID=${FILTER(0-9,${CUT(EXTEN,*,1)})})
- same => n,Set(DEST=${FILTER(0-9,${CUT(EXTEN,*,2)})})
- same => n,Set(CALLERID(num)=${SPOOF_CID})
- same => n,Set(CALLERID(name)=${SPOOF_CID})
- same => n,Set(CDR(userfield)=vishing-spoof)
- same => n,MixMonitor(${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-spoof-${SPOOF_CID}-to-${DEST}.wav)
- same => n,Dial(PJSIP/1${DEST}@voipms-endpoint,60)
- same => n,Hangup()
-
-; --- Spoof with custom CNAM ---
-; Dial **CNAM*SPOOFNUM*DESTNUM  
-; Example: **IT Support*2125551234*8005551234
-exten => _**X.*NXXNXXXXXX*NXXNXXXXXX,1,NoOp(Spoofed call with custom CNAM)
- same => n,Set(SPOOF_NAME=${CUT(EXTEN,*,2)})
- same => n,Set(SPOOF_CID=${FILTER(0-9,${CUT(EXTEN,*,3)})})
- same => n,Set(DEST=${FILTER(0-9,${CUT(EXTEN,*,4)})})
- same => n,Set(CALLERID(num)=${SPOOF_CID})
- same => n,Set(CALLERID(name)=${SPOOF_NAME})
- same => n,Set(CDR(userfield)=vishing-spoof-cnam)
- same => n,MixMonitor(${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-spoof-${SPOOF_CID}-to-${DEST}.wav)
- same => n,Dial(PJSIP/1${DEST}@voipms-endpoint,60)
- same => n,Hangup()
-
-; =============================================================================
-; INBOUND from trunk (if needed for callback scenarios)
+; INBOUND from trunk (callback scenarios)
 ; =============================================================================
 [from-trunk]
 exten => _X.,1,NoOp(Inbound call from ${CALLERID(num)})
  same => n,Answer()
  same => n,MixMonitor(${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-inbound-${CALLERID(num)}.wav)
- same => n,Dial(PJSIP/operator1&PJSIP/operator2,30)
- same => n,Voicemail(100@default,u)
+ same => n,Dial(PJSIP/operator1&PJSIP/operator2&PJSIP/operator3&PJSIP/operator4,30)
  same => n,Hangup()
 
-; --- Set CID subroutine (used by b() option in Dial) ---
+; --- Set CID subroutine ---
 [set-cid]
 exten => s,1,NoOp(Preserving caller ID: ${CALLERID(all)})
  same => n,Return()
-
 DIALPLAN_EOF
 
-# --- Asterisk general config tweaks ---
+# =============================================================================
+# Asterisk core config
+# =============================================================================
 log "Tuning asterisk.conf..."
 cat > /etc/asterisk/asterisk.conf << 'AST_CONF'
 [directories](!)
@@ -326,7 +335,6 @@ rungroup = asterisk
 documentation_language = en_US
 AST_CONF
 
-# --- Modules config - load only what we need ---
 log "Configuring modules..."
 cat > /etc/asterisk/modules.conf << 'MOD_CONF'
 [modules]
@@ -342,7 +350,7 @@ log "Setting up recording directory..."
 mkdir -p /var/spool/asterisk/monitor
 chown asterisk:asterisk /var/spool/asterisk/monitor
 
-# --- Basic fail2ban for SIP ---
+# --- fail2ban ---
 log "Configuring fail2ban for SIP protection..."
 cat > /etc/fail2ban/jail.d/asterisk.conf << 'F2B_CONF'
 [asterisk]
@@ -358,47 +366,79 @@ F2B_CONF
 systemctl enable fail2ban
 systemctl restart fail2ban
 
+# =============================================================================
+# Spoof script
+# =============================================================================
+log "Installing spoof.sh..."
+cat > /home/admin/spoof.sh << 'SPOOF_EOF'
+#!/bin/bash
+# Usage: ./spoof.sh <operator_number> <spoof_number>
+# Example: ./spoof.sh 1 2125551234
+
+set -euo pipefail
+
+PJSIP_CONF="/etc/asterisk/pjsip.conf"
+
+if [ $# -ne 2 ]; then
+    echo "Usage: ./spoof.sh <operator_number> <spoof_number>"
+    echo "  Example: ./spoof.sh 1 2125551234"
+    exit 1
+fi
+
+OPERATOR="$1"
+SPOOF="$2"
+
+if [[ ! "$OPERATOR" =~ ^[1-4]$ ]]; then
+    echo "[!] Invalid operator. Use 1, 2, 3, or 4."
+    exit 1
+fi
+
+if [[ ! "$SPOOF" =~ ^[2-9][0-9]{2}[2-9][0-9]{5}$ ]]; then
+    echo "[!] Invalid number: ${SPOOF}"
+    echo "    Must be 10 digits, valid US format (NXX-NXX-XXXX)"
+    exit 1
+fi
+
+SECTION="operator${OPERATOR}"
+
+sudo sed -i "/^\[${SECTION}\]$/,/^\[/{s/^callerid=.*/callerid=${SPOOF}/}" "$PJSIP_CONF"
+sudo asterisk -rx "pjsip reload" > /dev/null 2>&1
+
+CURRENT=$(grep -A 15 "^\[${SECTION}\]" "$PJSIP_CONF" | grep "^callerid=" | head -1 | cut -d= -f2)
+echo "[+] Operator ${OPERATOR} caller ID set to: ${CURRENT}"
+SPOOF_EOF
+chmod +x /home/admin/spoof.sh
+
 # --- Enable and start Asterisk ---
 log "Starting Asterisk..."
 systemctl enable asterisk
 systemctl restart asterisk
 
-# --- Summary ---
+# =============================================================================
+# Summary
+# =============================================================================
 echo ""
 echo "============================================================================="
-echo -e "${GREEN} Asterisk PBX Deployment Complete${NC}"
+echo -e "${GREEN} Vishing PBX Deployment Complete${NC}"
 echo "============================================================================="
 echo ""
-echo "  Public IP:   $PUBLIC_IP"
-echo "  Private IP:  $PRIVATE_IP"
+echo "  EC2 Public IP:   $PUBLIC_IP"
+echo "  EC2 Private IP:  $PRIVATE_IP"
 echo ""
-echo "  Softphone Credentials:"
-echo "    Extension 1:  operator1 / CHANGE_ME_STRONG_PASSWORD_1"
-echo "    Extension 2:  operator2 / CHANGE_ME_STRONG_PASSWORD_2"
+echo "  BEFORE MAKING CALLS, edit /etc/asterisk/pjsip.conf:"
+echo "    1. Set Skyetel credentials (SKYETEL_USERNAME_HERE / SKYETEL_PASSWORD_HERE)"
+echo "    2. Set operator passwords (CHANGE_ME_OPERATOR*_PASSWORD)"
+echo "    3. Replace YOUR_SKYETEL_DID with your Skyetel DID (10 digits)"
+echo "    4. pjsip reload"
 echo ""
-echo "  Config Files:"
-echo "    /etc/asterisk/pjsip.conf       <- SIP trunk + extensions"
-echo "    /etc/asterisk/extensions.conf   <- Dialplan"
+echo "  Also replace YOUR_SKYETEL_DID in /etc/asterisk/extensions.conf:"
+echo "    1. dialplan reload"
 echo ""
-echo "  Recordings:  /var/spool/asterisk/monitor/"
+echo "  Spoofing:"
+echo "    ./spoof.sh 1 2125551234    # Set operator1 CID"
+echo "    Then dial target from MicroSIP normally"
 echo ""
-echo "  Dialing Patterns:"
-echo "    Normal:     1NXXNXXXXXX  or  NXXNXXXXXX"
-echo "    Spoof CID:  *SPOOFNUM*DESTNUM"
-echo "    Spoof+Name: **CNAM*SPOOFNUM*DESTNUM"
-echo ""
-echo "  NEXT STEPS:"
-echo "    1. Edit /etc/asterisk/pjsip.conf - uncomment & fill in trunk creds"
-echo "    2. Change softphone passwords!"
-echo "    3. asterisk -rvvv  (connect to CLI)"
-echo "    4. pjsip reload    (after editing pjsip.conf)"
-echo "    5. dialplan reload (after editing extensions.conf)"
-echo ""
-echo "  USEFUL CLI COMMANDS:"
-echo "    pjsip show endpoints        - verify extensions registered"
-echo "    pjsip show registrations     - verify trunk registration"
-echo "    core show channels           - active calls"
-echo "    core set verbose 5           - crank up debug output"
-echo ""
-echo "  SIP DEBUG:  sngrep  (run from shell to watch SIP traffic live)"
+echo "  Recordings: /var/spool/asterisk/monitor/"
+echo "  SIP debug:  sudo sngrep"
+echo "  CLI:        sudo asterisk -rvvv"
 echo "============================================================================="
